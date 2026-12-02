@@ -1,13 +1,23 @@
 """Run separately from unit stubs inside an isolated real AstrBot image."""
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
 import types
+from unittest.mock import AsyncMock, patch
 
 from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.core.platform.platform import Platform
+from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (
+    QQOfficialPlatformAdapter,
+)
+from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_adapter import (
+    QQOfficialWebhookPlatformAdapter,
+)
+from astrbot.core.star.context import Context
 from astrbot.core.star.filter.command import CommandFilter
 
 root = Path(__file__).resolve().parents[1]
@@ -55,3 +65,51 @@ with tempfile.TemporaryDirectory() as temp:
 print(
     "real AstrBot import, command argument parsing, template schema and config persistence: PASS"
 )
+
+
+async def check_qq_official_routes(directory):
+    config = AstrBotConfig(str(directory / "plugin.json"), schema=schema)
+    context = object.__new__(Context)
+    context.registered_web_apis = []
+    context.astrbot_config_mgr = types.SimpleNamespace(get_conf=lambda _umo: {})
+    with patch.object(module.StarTools, "get_data_dir", return_value=directory):
+        plugin = module.Main(context, config)
+    target = plugin._parse_notify_target("qq-test:GroupMessage:bot_test-group", target_index=1)
+    assert target is not None
+    for adapter_type in (QQOfficialPlatformAdapter, QQOfficialWebhookPlatformAdapter):
+        adapter = object.__new__(adapter_type)
+        adapter.config = {"id": "qq-test"}
+        adapter.use_markdown_default = True
+        adapter._allow_group_proactive_send = True
+        adapter._session_scene = {}
+        adapter._session_last_message_id = {}
+        send = AsyncMock(return_value={"id": "test-receipt"})
+        adapter.client = types.SimpleNamespace(
+            api=types.SimpleNamespace(post_group_message=send),
+        )
+        context.platform_manager = types.SimpleNamespace(platform_insts=[adapter])
+
+        cold = await plugin._push_text([target], "test announcement")
+        send.assert_not_awaited()
+        assert cold.failed == [target] and not cold.succeeded, adapter_type.__name__
+
+        adapter.remember_session_scene("test-group", "group")
+        warm = await plugin._push_text([target], "test announcement")
+        send.assert_awaited_once()
+        assert warm.succeeded == [target] and not warm.failed, adapter_type.__name__
+        assert send.await_args.kwargs["group_openid"] == "test-group"
+        assert "msg_id" not in send.await_args.kwargs
+
+        adapter._allow_group_proactive_send = False
+        adapter.remember_session_message_id("test-group", "test-message")
+        passive = await plugin._push_text([target], "test announcement")
+        assert passive.succeeded == [target] and send.await_count == 2
+        assert send.await_args.kwargs["msg_id"] == "test-message"
+
+
+with (
+    tempfile.TemporaryDirectory() as temp,
+    patch.object(Platform, "send_by_session", new=AsyncMock()),
+):
+    asyncio.run(check_qq_official_routes(Path(temp)))
+print("QQ Official and Webhook cold, proactive and cached-message group routes: PASS")
