@@ -5069,6 +5069,29 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
                 self._log_warn("push", "target delivery outcome unknown", **fields)
         return PushResult(succeeded, failed, uncertain)
 
+    def _qq_official_group_route_unavailable(self, target: NotifyTarget) -> bool:
+        _, message_type, session_id = target.umo.split(":", 2)
+        if message_type != "GroupMessage":
+            return False
+        get_platform = getattr(self.context, "get_platform_inst", None)
+        platform = get_platform(target.platform_id) if callable(get_platform) else None
+        if platform is None or platform.meta().name not in {
+            "qq_official",
+            "qq_official_webhook",
+        }:
+            return False
+
+        # Stock AstrBot can report a matched adapter even when it skipped the send.
+        scenes = getattr(platform, "_session_scene", None)
+        message_ids = getattr(platform, "_session_last_message_id", None)
+        if not isinstance(scenes, dict) or not isinstance(message_ids, dict):
+            return False
+        group_id = session_id.rsplit("_", 1)[-1]
+        proactive = scenes.get(group_id) == "group" and getattr(
+            platform, "_allow_group_proactive_send", False,
+        )
+        return not (proactive or message_ids.get(group_id))
+
     async def _send_to_target(
         self,
         target: NotifyTarget,
@@ -5082,6 +5105,9 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
             legacy=bool(target.legacy_group_id),
         )
         try:
+            if self._qq_official_group_route_unavailable(target):
+                self._log_warn("send", "QQ Official group route unavailable", **fields)
+                return False
             sent = await self.context.send_message(
                 session=target.umo,
                 message_chain=chain,
