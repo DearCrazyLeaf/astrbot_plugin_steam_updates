@@ -355,6 +355,38 @@ class SubscriptionsTest(unittest.IsolatedAsyncioTestCase):
         await self.p._poll_once()
         self.assertEqual([t for batch in self.sent for t in batch[0]], [self.b])
 
+    async def test_qq_official_cold_route_retries_only_that_group(self):
+        qq_group = "qq-a:GroupMessage:bot_100"
+        self.config["notify_umos"] = [qq_group, self.b]
+        self.p._deliver_poll_payload = self.m.SteamUpdatePush._deliver_poll_payload.__get__(self.p)
+        sent = []
+
+        async def send(session, message_chain):
+            sent.append(session)
+            # Stock AstrBot reports that it found the adapter, even on a cold route.
+            return True
+
+        qq = SimpleNamespace(
+            meta=lambda: SimpleNamespace(name="qq_official"),
+            _session_scene={},
+            _session_last_message_id={},
+            _allow_group_proactive_send=True,
+        )
+        self.p.context = SimpleNamespace(
+            get_platform_inst=lambda platform_id: qq if platform_id == "qq-a" else None,
+            send_message=send,
+        )
+
+        self.news = {"730": [self.item("new")]}
+        await self.p._poll_once()
+        self.assertEqual(sent, [self.b])
+
+        qq._session_scene["100"] = "group"
+        await self.p._poll_once()
+        self.assertEqual(sent, [self.b, qq_group])
+        await self.p._poll_once()
+        self.assertEqual(sent, [self.b, qq_group])
+
     async def test_uncertain_target_is_not_automatically_retried(self):
         self.news = {"730": [self.item("n1")]}
         self.outcomes[self.a] = "uncertain"
